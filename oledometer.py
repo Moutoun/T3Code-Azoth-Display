@@ -1,4 +1,4 @@
-"""Show remaining Codex and Claude usage on the ROG Azoth's OLED screen."""
+"""Show the AI usage limits tracked by T3 Code on a ROG Azoth's OLED screen."""
 
 import argparse
 import ctypes
@@ -6,14 +6,10 @@ import json
 import logging
 import math
 import os
-import queue
-import shutil
 import subprocess
 import sys
-import threading
 import time
-import urllib.error
-import urllib.request
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -21,29 +17,27 @@ from PIL import Image, ImageDraw, ImageFont
 
 __version__ = "1.0.0"
 
-APP_NAME = "AzothUsage"
+APP_NAME = "Oledometer"
 VENDOR_ID = 0x0B05  # ASUS
 PRODUCT_ID = 0x1ACE  # ROG Omni Receiver
 SCREEN_SIZE = (208, 64)
 CHUNK_SIZE = 59
-KEYBOARD_RETRY_SECONDS = 30
+CHECK_SECONDS = 30  # also how soon a sleeping keyboard is tried again
+RESEND_SECONDS = 300  # refresh the screen even if nothing changed
+MAX_AGE_SECONDS = 3600  # older data means T3 Code is probably closed
+MAX_ROWS = 4
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 LABELS = {"en": ("LEFT", "5H", "7D"), "fr": ("RESTE", "5H", "7J")}
 NO_DATA = (None, None)
 
-log = logging.getLogger("azoth-usage")
-
-
-class ProviderError(Exception):
-    """Usage could not be read from Codex or Claude."""
+log = logging.getLogger("oledometer")
 
 
 class KeyboardUnavailable(Exception):
     """The keyboard is unplugged, asleep or not answering."""
 
 
-# --- Usage providers: each returns (5-hour % left, 7-day % left) ---
+# --- Usage: rows of (label, (5-hour % left, 7-day % left)) ---
 
 
 def remaining(used):
@@ -52,143 +46,57 @@ def remaining(used):
     return max(0, min(100, round(100 - used)))
 
 
-def parse_codex_limits(limits):
-    """Sort Codex's windows by duration, since plans can expose different ones."""
-    result = [None, None]
-    for position, name in enumerate(("primary", "secondary")):
-        window = limits.get(name)
-        if not window:
+def parse_time(text):
+    try:
+        time_ = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return time_ if time_.tzinfo else time_.replace(tzinfo=timezone.utc)
+
+
+def service_rows(service, now):
+    """Turn one T3 Code service into rows; empty if it has no usage limits."""
+    limits = service.get("usageLimits") or {}
+    if not service.get("enabled") or not (
+        limits.get("windows") or limits.get("unavailable")
+    ):
+        return []
+    name = str(service.get("displayName") or service["instanceId"]).upper()[:9]
+    checked = parse_time(limits.get("checkedAt"))
+    if checked is None or (now - checked).total_seconds() > MAX_AGE_SECONDS:
+        return [(name, NO_DATA)]
+
+    rows = {}
+    for window in limits.get("windows") or []:
+        slot = {"session": 0, "weekly": 1}.get(window.get("kind"))
+        if slot is None:
             continue
-        minutes = window.get("windowDurationMins")
-        slot = position if minutes is None else int(minutes > 24 * 60)
-        result[slot] = remaining(window.get("usedPercent"))
-    return tuple(result)
+        # Antigravity has a separate allowance for Claude and GPT models.
+        third_party = str(window.get("id")).startswith("3p-")
+        row = rows.setdefault("CL/GPT" if third_party else name, [None, None])
+        resets = parse_time(window.get("resetsAt"))
+        if row[slot] is None and not (resets and resets <= now):
+            row[slot] = remaining(window.get("usedPercent"))
+    return [(label, tuple(row)) for label, row in rows.items()] or [(name, NO_DATA)]
 
 
-def stop_process_tree(process):
-    """Stop the process and its children.
-
-    npm installs Codex as cmd.exe -> node.exe -> codex.exe. Popen.terminate()
-    would only stop cmd.exe and leak the other two on every refresh.
-    """
-    subprocess.run(
-        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    try:
-        process.stdin.close()  # Codex also exits by itself when its input closes.
-    except OSError:
-        pass
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        process.kill()
-
-
-def codex_usage(timeout=15):
-    executable = shutil.which("codex.cmd") or shutil.which("codex.exe")
-    if not executable:
-        raise ProviderError("Codex CLI not found in PATH")
-    process = subprocess.Popen(
-        [executable, "app-server"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    messages = queue.Queue()
-
-    def read_messages():
-        with process.stdout:
-            for line in process.stdout:
-                try:
-                    messages.put(json.loads(line))
-                except ValueError:
-                    pass
-
-    def send(message):
-        process.stdin.write(json.dumps(message) + "\n")
-        process.stdin.flush()
-
-    def request(request_id, method, params):
-        send({"id": request_id, "method": method, "params": params})
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                message = messages.get(timeout=max(0, deadline - time.monotonic()))
-            except queue.Empty:
-                raise ProviderError(f"Codex did not answer {method}") from None
-            if message.get("id") == request_id:
-                if "error" in message:
-                    raise ProviderError(f"Codex refused {method}; are you signed in?")
-                return message.get("result") or {}
-
-    threading.Thread(target=read_messages, daemon=True).start()
-    try:
-        client = {"name": "azoth-usage", "version": __version__}
-        request(1, "initialize", {"clientInfo": client})
-        send({"method": "initialized"})
-        result = request(2, "account/rateLimits/read", None)
-        return parse_codex_limits(result.get("rateLimits") or {})
-    except OSError as error:
-        raise ProviderError("Codex stopped unexpectedly") from error
-    finally:
-        stop_process_tree(process)
-
-
-def claude_usage(timeout=15):
-    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    try:
-        credentials = json.loads((config / ".credentials.json").read_text("utf-8"))
-        oauth = credentials["claudeAiOauth"]
-        token = oauth["accessToken"]
-    except (OSError, ValueError, KeyError, TypeError):
-        raise ProviderError("Claude Code sign-in not found") from None
-    if oauth.get("expiresAt") and oauth["expiresAt"] / 1000 <= time.time():
-        raise ProviderError("Claude sign-in expired; open Claude Code to renew it")
-
-    request = urllib.request.Request(
-        CLAUDE_USAGE_URL,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "anthropic-beta": "oauth-2025-04-20",
-            "User-Agent": f"azoth-usage/{__version__}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            usage = json.load(response)
-    except urllib.error.HTTPError as error:
-        raise ProviderError(f"Claude returned HTTP {error.code}") from None
-    except (OSError, ValueError) as error:
-        raise ProviderError(f"Claude request failed: {type(error).__name__}") from None
-    return tuple(
-        remaining((usage.get(window) or {}).get("utilization"))
-        for window in ("five_hour", "seven_day")
-    )
-
-
-PROVIDERS = {"codex": codex_usage, "claude": claude_usage}
-
-
-def collect(names):
+def collect(t3_home, show=(), now=None):
+    """Read the usage limits that T3 Code saves for each service."""
+    now = now or datetime.now(timezone.utc)
     rows = []
-    for name in names:
+    for path in sorted((t3_home / "caches").glob("*.json")):
         try:
-            values = PROVIDERS[name]()
-            log.info("%s: %s", name, format_values(values))
-        except ProviderError as error:
-            values = NO_DATA
-            log.warning("%s unavailable: %s", name, error)
-        except Exception:
-            values = NO_DATA
-            log.exception("%s failed unexpectedly", name)
-        rows.append((name, values))
-    return rows
+            service = json.loads(path.read_text("utf-8"))
+            if not isinstance(service, dict) or "driver" not in service:
+                continue  # another kind of T3 Code cache
+            names = {str(service.get(k)).lower() for k in ("instanceId", "displayName")}
+            if show and not names & {name.lower() for name in show}:
+                continue
+            rows += service_rows(service, now)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            log.warning("could not read %s: %s", path.name, type(error).__name__)
+    order = {"CODEX": 0, "CLAUDE": 1}
+    return sorted(rows, key=lambda row: order.get(row[0], 2))[:MAX_ROWS]
 
 
 # --- Screen ---
@@ -213,15 +121,19 @@ def load_font(filename, size):
 def render(rows, language="en"):
     image = Image.new("L", SCREEN_SIZE, 0)
     draw = ImageDraw.Draw(image)
-    regular = load_font("consola.ttf", 14)
-    bold = load_font("consolab.ttf", 15)
+    # Shrink the rows so that three or four still fit.
+    positions, size = {3: ((18, 33, 48), 13), 4: ((17, 29, 41, 52), 11)}.get(
+        len(rows), ((19, 41), 14)
+    )
+    regular = load_font("consola.ttf", size)
+    bold = load_font("consolab.ttf", size + 1 if len(rows) < 3 else size)
     small = load_font("consola.ttf", 11)
 
     for x, label in zip((4, 86, 150), LABELS[language]):
         draw.text((x, 1), label, font=small, fill=200)
     draw.line((3, 16, 204, 16), fill=110)
-    for y, (name, values) in zip((19, 41), rows):
-        draw.text((4, y), name.upper(), font=bold, fill=255)
+    for y, (label, values) in zip(positions, rows):
+        draw.text((4, y), label, font=bold, fill=255)
         for x, value in zip((82, 146), values):
             draw.text((x, y), format_value(value), font=regular, fill=255)
     return image
@@ -295,28 +207,37 @@ def send_to_keyboard(payload, product_id=PRODUCT_ID):
 
 
 def run_forever(options):
-    next_refresh = 0
-    payload = None
-    pending = False
+    shown = None
+    sent_at = 0
+    last_rows = None
     last_problem = None
     while True:
-        if time.monotonic() >= next_refresh:
-            next_refresh = time.monotonic() + options.interval
-            payload = encode(render(collect(options.show), options.lang))
-            pending = True
-        if pending:
+        rows = collect(options.t3_home, options.show)
+        if rows != last_rows:
+            last_rows = rows
+            log_rows(rows, options.t3_home)
+        payload = encode(render(rows, options.lang))
+        if payload != shown or time.monotonic() - sent_at >= RESEND_SECONDS:
             try:
                 send_to_keyboard(payload, options.product_id)
-                pending = False
+                shown = payload
+                sent_at = time.monotonic()
+                if last_problem:
+                    log.info("keyboard is back")
                 last_problem = None
-                log.info("screen updated")
             except KeyboardUnavailable as error:
                 # Log each problem once, not on every retry.
                 if str(error) != last_problem:
                     last_problem = str(error)
                     log.warning("keyboard unavailable: %s", error)
-        delay = max(0, next_refresh - time.monotonic())
-        time.sleep(min(delay, KEYBOARD_RETRY_SECONDS) if pending else delay)
+        time.sleep(CHECK_SECONDS)
+
+
+def log_rows(rows, t3_home):
+    if not rows:
+        log.warning("no usage limits found in %s", t3_home / "caches")
+    for label, values in rows:
+        log.info("%s: %s", label, format_values(values))
 
 
 def set_autostart(options):
@@ -328,18 +249,19 @@ def set_autostart(options):
                 winreg.DeleteValue(key, APP_NAME)
             except FileNotFoundError:
                 pass
-            print("Azoth Usage will no longer start with Windows.")
+            print("Oledometer will no longer start with Windows.")
             return
         winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, autostart_command(options))
-    print("Azoth Usage will start with Windows. Keep this folder where it is.")
+    print("Oledometer will start with Windows. Keep this folder where it is.")
 
 
 def autostart_command(options):
     python = Path(sys.executable).with_name("pythonw.exe")
     return subprocess.list2cmdline(
         [str(python), str(Path(__file__).resolve())]
-        + ["--interval", str(options.interval), "--lang", options.lang]
-        + ["--product-id", hex(options.product_id), "--show", *options.show]
+        + ["--lang", options.lang, "--product-id", hex(options.product_id)]
+        + ["--t3-home", str(options.t3_home)]
+        + (["--show", *options.show] if options.show else [])
     )
 
 
@@ -361,7 +283,7 @@ def set_up_logging(to_file):
         folder.mkdir(parents=True, exist_ok=True)
         handlers.append(
             RotatingFileHandler(
-                folder / "azoth-usage.log",
+                folder / "oledometer.log",
                 maxBytes=500_000,
                 backupCount=1,
                 encoding="utf-8",
@@ -372,15 +294,8 @@ def set_up_logging(to_file):
     )
 
 
-def interval_seconds(text):
-    value = int(text)
-    if value < 60:
-        raise argparse.ArgumentTypeError("must be at least 60 seconds")
-    return value
-
-
 def parse_args(arguments=None):
-    parser = argparse.ArgumentParser(prog="azoth_usage.py", description=__doc__)
+    parser = argparse.ArgumentParser(prog="oledometer.py", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--once", action="store_true", help="update once, then exit")
@@ -392,34 +307,35 @@ def parse_args(arguments=None):
         "--uninstall", action="store_true", help="stop starting with Windows"
     )
     parser.add_argument(
-        "--show", nargs="+", choices=PROVIDERS, default=list(PROVIDERS),
-        help="which rows to show (default: codex claude)",
+        "--show", nargs="+", metavar="NAME", default=[],
+        help="only show these T3 Code services, e.g. codex claude (default: all)",
     )
     parser.add_argument("--lang", choices=LABELS, default="en", help="screen language")
     parser.add_argument(
-        "--interval", type=interval_seconds, default=300, metavar="SECONDS",
-        help="time between refreshes (default: 300, minimum: 60)",
+        "--t3-home", type=lambda text: Path(text).resolve(), metavar="FOLDER",
+        default=Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3"),
+        help="T3 Code's data folder (default: ~/.t3)",
     )
     parser.add_argument(
         "--product-id", type=lambda text: int(text, 16), default=PRODUCT_ID,
         metavar="HEX", help=f"USB product ID (default: {PRODUCT_ID:04x})",
     )
-    options = parser.parse_args(arguments)
-    options.show = list(dict.fromkeys(options.show))
-    return options
+    return parser.parse_args(arguments)
 
 
 def main():
     options = parse_args()
     if sys.platform != "win32":
-        sys.exit("Azoth Usage only supports Windows.")
+        sys.exit("Oledometer only supports Windows.")
     if options.install or options.uninstall:
         set_autostart(options)
         return
     one_shot = options.once or options.preview
     set_up_logging(to_file=not one_shot)
     if one_shot:
-        image = render(collect(options.show), options.lang)
+        rows = collect(options.t3_home, options.show)
+        log_rows(rows, options.t3_home)
+        image = render(rows, options.lang)
         if options.preview:
             image.save(options.preview)
             return
@@ -431,7 +347,7 @@ def main():
         return
     instance = claim_single_instance()
     if instance is None:
-        sys.exit("Azoth Usage is already running.")
+        sys.exit("Oledometer is already running.")
     try:
         run_forever(options)
     except KeyboardInterrupt:

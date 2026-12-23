@@ -1,34 +1,33 @@
-# Azoth Usage
+# Oledometer
 
-Shows how much of your Codex and Claude usage is left on the OLED screen of an ASUS ROG Azoth keyboard.
+Shows the AI usage you have left in [T3 Code](https://t3.codes) on the OLED screen of an ASUS ROG Azoth keyboard: Codex, Claude, Gemini (Antigravity) and any other service whose limits T3 Code tracks.
 
-![The screen showing Codex and Claude usage left for 5 hours and 7 days](docs/screen.png)
+![The screen showing Codex, Claude and Gemini usage left for 5 hours and 7 days](docs/screen.png)
 
-This is an unofficial project, not affiliated with ASUS, OpenAI or Anthropic.
+This is an unofficial project, not affiliated with T3 Code, ASUS or any AI provider.
 
 ## Requirements
 
 - Windows and Python 3.10 or later
+- T3 Code, signed in to the services you want to see
 - A ROG Azoth connected through the ROG Omni Receiver (USB ID `0b05:1ace`). This is the only setup tested.
-- [Codex CLI](https://github.com/openai/codex), signed in, for the Codex row
-- [Claude Code](https://claude.com/claude-code), signed in with a Claude subscription, for the Claude row
 
 ## Install
 
 ```powershell
-git clone https://github.com/Moutoun/azoth-usage.git
-cd azoth-usage
+git clone https://github.com/Moutoun/oledometer.git
+cd oledometer
 python -m pip install -r requirements.txt
-python azoth_usage.py --once
+python oledometer.py --once
 ```
 
 If the screen updates, make it start with Windows:
 
 ```powershell
-python azoth_usage.py --install
+python oledometer.py --install
 ```
 
-It starts the next time you sign in. To start it now, run `pythonw azoth_usage.py`. Undo with `--uninstall`.
+It starts the next time you sign in. To start it now, run `pythonw oledometer.py`. Undo with `--uninstall`.
 
 ## Options
 
@@ -36,27 +35,28 @@ It starts the next time you sign in. To start it now, run `pythonw azoth_usage.p
 | --- | --- |
 | `--once` | Update the screen once, then exit |
 | `--preview FILE.png` | Save the screen as an image; no keyboard needed |
-| `--show codex` | Show only one service (`codex` or `claude`) |
+| `--show codex claude` | Show only these T3 Code services |
 | `--lang fr` | Use French labels (default: `en`) |
-| `--interval 600` | Seconds between refreshes (default: 300, minimum: 60) |
+| `--t3-home FOLDER` | T3 Code's data folder (default: `~/.t3`) |
 | `--product-id 1ace` | Try another USB product ID |
 | `--install`, `--uninstall` | Start with Windows, or stop doing so |
 
 Add your other options to `--install` to keep them, for example `--install --lang fr`.
 
-## Privacy
+## How it works
 
-- **Codex:** the script asks your local Codex CLI and never reads its credentials.
-- **Claude:** the script reads the access token that Claude Code stores in `~/.claude/.credentials.json` and sends it only to `api.anthropic.com`. It never logs or changes it. The usage endpoint is undocumented and may stop working. To avoid this entirely, use `--show codex`.
+T3 Code saves each service's usage limits in `~/.t3/caches`. Oledometer reads those files every 30 seconds and draws up to four rows. It makes no network requests, reads no passwords or tokens, and starts no other programs.
+
+The numbers are only as recent as T3 Code's last check, so keep T3 Code open. These files are internal to T3 Code (tested with 0.1.17), so an update could change them.
 
 ## Troubleshooting
 
-The log is in `%LOCALAPPDATA%\AzothUsage\azoth-usage.log`.
+The log is in `%LOCALAPPDATA%\Oledometer\oledometer.log`.
 
-- **`no answer; it is probably asleep`:** press a key. The script retries every 30 seconds.
+- **`--` instead of a number:** the service has no such limit, the limit has just reset, or T3 Code hasn't checked it for over an hour.
+- **A service is missing:** check that it is enabled in T3 Code and that T3 Code shows its usage limits.
+- **`no answer; it is probably asleep`:** press a key. The script tries again within about 30 seconds.
 - **`receiver not found`:** check that the receiver is plugged in. Other models may use another USB ID or protocol.
-- **`Claude sign-in expired`:** open Claude Code and send a message to renew it.
-- **A row shows `--`:** that value was unavailable; the log says why.
 
 ## Development
 
