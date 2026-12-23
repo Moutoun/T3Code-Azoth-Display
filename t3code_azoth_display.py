@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 __version__ = "1.0.0"
 
-APP_NAME = "Oledometer"
+APP_NAME = "T3CodeAzothDisplay"
 VENDOR_ID = 0x0B05  # ASUS
 PRODUCT_ID = 0x1ACE  # ROG Omni Receiver
 SCREEN_SIZE = (208, 64)
@@ -30,7 +30,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 LABELS = {"en": ("LEFT", "5H", "7D"), "fr": ("RESTE", "5H", "7J")}
 NO_DATA = (None, None)
 
-log = logging.getLogger("oledometer")
+log = logging.getLogger("t3code-azoth-display")
 
 
 class KeyboardUnavailable(Exception):
@@ -249,10 +249,10 @@ def set_autostart(options):
                 winreg.DeleteValue(key, APP_NAME)
             except FileNotFoundError:
                 pass
-            print("Oledometer will no longer start with Windows.")
+            print("T3Code Azoth Display will no longer start with Windows.")
             return
         winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, autostart_command(options))
-    print("Oledometer will start with Windows. Keep this folder where it is.")
+    print("T3Code Azoth Display will start with Windows. Keep this folder where it is.")
 
 
 def autostart_command(options):
@@ -283,7 +283,7 @@ def set_up_logging(to_file):
         folder.mkdir(parents=True, exist_ok=True)
         handlers.append(
             RotatingFileHandler(
-                folder / "oledometer.log",
+                folder / "display.log",
                 maxBytes=500_000,
                 backupCount=1,
                 encoding="utf-8",
@@ -295,7 +295,7 @@ def set_up_logging(to_file):
 
 
 def parse_args(arguments=None):
-    parser = argparse.ArgumentParser(prog="oledometer.py", description=__doc__)
+    parser = argparse.ArgumentParser(prog="t3code_azoth_display.py", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--once", action="store_true", help="update once, then exit")
@@ -326,7 +326,7 @@ def parse_args(arguments=None):
 def main():
     options = parse_args()
     if sys.platform != "win32":
-        sys.exit("Oledometer only supports Windows.")
+        sys.exit("T3Code Azoth Display only supports Windows.")
     if options.install or options.uninstall:
         set_autostart(options)
         return
@@ -347,7 +347,7 @@ def main():
         return
     instance = claim_single_instance()
     if instance is None:
-        sys.exit("Oledometer is already running.")
+        sys.exit("T3Code Azoth Display is already running.")
     try:
         run_forever(options)
     except KeyboardInterrupt:

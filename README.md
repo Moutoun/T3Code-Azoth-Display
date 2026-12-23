@@ -1,4 +1,4 @@
-# Oledometer
+# T3Code Azoth Display
 
 Shows the AI usage you have left in [T3 Code](https://t3.codes) on the OLED screen of an ASUS ROG Azoth keyboard: Codex, Claude, Gemini (Antigravity) and any other service whose limits T3 Code tracks.
 
@@ -15,19 +15,19 @@ This is an unofficial project, not affiliated with T3 Code, ASUS or any AI provi
 ## Install
 
 ```powershell
-git clone https://github.com/Moutoun/oledometer.git
-cd oledometer
+git clone https://github.com/Moutoun/T3Code-Azoth-Display.git
+cd T3Code-Azoth-Display
 python -m pip install -r requirements.txt
-python oledometer.py --once
+python t3code_azoth_display.py --once
 ```
 
 If the screen updates, make it start with Windows:
 
 ```powershell
-python oledometer.py --install
+python t3code_azoth_display.py --install
 ```
 
-It starts the next time you sign in. To start it now, run `pythonw oledometer.py`. Undo with `--uninstall`.
+It starts the next time you sign in. To start it now, run `pythonw t3code_azoth_display.py`. Undo with `--uninstall`.
 
 ## Options
 
@@ -45,13 +45,13 @@ Add your other options to `--install` to keep them, for example `--install --lan
 
 ## How it works
 
-T3 Code saves each service's usage limits in `~/.t3/caches`. Oledometer reads those files every 30 seconds and draws up to four rows. It makes no network requests, reads no passwords or tokens, and starts no other programs.
+T3 Code saves each service's usage limits in `~/.t3/caches`. T3Code Azoth Display reads those files every 30 seconds and draws up to four rows. It makes no network requests, reads no passwords or tokens, and starts no other programs.
 
 The numbers are only as recent as T3 Code's last check, so keep T3 Code open. These files are internal to T3 Code (tested with 0.1.17), so an update could change them.
 
 ## Troubleshooting
 
-The log is in `%LOCALAPPDATA%\Oledometer\oledometer.log`.
+The log is in `%LOCALAPPDATA%\T3CodeAzothDisplay\display.log`.
 
 - **`--` instead of a number:** the service has no such limit, the limit has just reset, or T3 Code hasn't checked it for over an hour.
 - **A service is missing:** check that it is enabled in T3 Code and that T3 Code shows its usage limits.

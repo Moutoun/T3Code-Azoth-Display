@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import oledometer as app
+import t3code_azoth_display as app
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 
